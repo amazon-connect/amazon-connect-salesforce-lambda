@@ -28,6 +28,7 @@ import time
 import requests
 import boto3
 import datetime
+from urllib.parse import quote
 from botocore.exceptions import ClientError
 from sf_util import get_arg
 from log_util import logger, sanitize_log
@@ -56,6 +57,32 @@ ACCESS_DENIED_MESSAGE_FRAGMENTS = (
   'insufficient privileges',
   'level of access necessary',
 )
+
+# Cache of DescribeSObject field-presence checks, shared across warm invocations.
+# Keyed by (sobject, field) -> (present: bool, checked_at_epoch: float). A managed-package
+# upgrade can add a field (e.g. Region__c) to the org without redeploying the Lambda, so the
+# cache must expire rather than pin a stale "False" forever. The TTL bounds the describe
+# calls to a handful per hour instead of one per record on the real-time queue-metrics loop.
+_FIELD_PRESENCE_CACHE = {}
+_FIELD_PRESENCE_TTL_SECONDS = int(os.getenv("FIELD_PRESENCE_TTL_SECONDS", "900"))
+
+# Cache of full DescribeSObject responses, keyed by sobject -> (describe_json, checked_at).
+# describe_sObject is called on the lookup / lookup_all validation path (once per request)
+# and by get_field_mapping; caching the whole response across warm invocations keeps the
+# describe call count to a handful per hour per object instead of several per request. Uses
+# the same TTL as the field-presence cache so a schema change is still picked up.
+_DESCRIBE_CACHE = {}
+
+
+def _path_segment(value):
+  """Percent-encode a value for use as a single REST URL path segment.
+
+  Every character outside the unreserved set (letters, digits, '-', '.', '_', '~') is
+  encoded, including '/', so the value always occupies exactly one segment. Salesforce
+  object names and record IDs contain only letters, digits and underscores, so their URLs
+  are unchanged."""
+  return quote(str(value), safe='')
+
 
 def is_access_denied(error):
   """True when a data-API error means the identity lacks permission, not that the
@@ -198,23 +225,41 @@ class Salesforce:
     return resp.json()['searchRecords']
 
   def describe_sObject(self, sobject):
+    # Serve from cache while fresh so repeated describes within a request (object + each
+    # field on the lookup validation path) and across warm invocations reuse one response
+    # instead of issuing a describe call each time.
+    cached = _DESCRIBE_CACHE.get(sobject)
+    if cached is not None and (time.time() - cached[1]) < _FIELD_PRESENCE_TTL_SECONDS:
+      return cached[0]
+
     logger.info("Salesforce: DescribeSObject")
-    url = '%s/services/data/%s/sobjects/%s/describe' % (self.host, self.version, sobject)
+    url = '%s/services/data/%s/sobjects/%s/describe' % (self.host, self.version, _path_segment(sobject))
     resp = self.makeRequest(self.request.get, **{"url": url, "params": {}})
-    return resp.json()
+    describe = resp.json()
+    _DESCRIBE_CACHE[sobject] = (describe, time.time())
+    return describe
 
   def isFieldInSObject(self, sobject, field):
+    # Serve from cache while fresh. sfRealTimeQueueMetrics calls this once per queue on a
+    # continuous loop; an uncached describe both floods CloudWatch Logs with the field
+    # payload and burns the Salesforce API quota. The TTL still lets a newly-added field be
+    # detected without a cold start.
+    cache_key = (sobject, field)
+    cached = _FIELD_PRESENCE_CACHE.get(cache_key)
+    if cached is not None and (time.time() - cached[1]) < _FIELD_PRESENCE_TTL_SECONDS:
+        return cached[0]
+
     logger.info("Salesforce: DescribeSObject field")
-    url = '%s/services/data/%s/sobjects/%s/describe' % (self.host, self.version, sobject)
+    url = '%s/services/data/%s/sobjects/%s/describe' % (self.host, self.version, _path_segment(sobject))
     resp = self.makeRequest(self.request.get, **{"url": url, "params": {}})
     fields = resp.json()['fields']
-    logger.info("Describe SObject Fields: " + str(fields))
 
-    #Check if field is on the list of fields for the specified sObject
-    for sf_field in fields:
-        if sf_field['name'] == field:
-            return True
-    return False
+    # Log only the outcome, not the full field metadata array. That array is the driver of
+    # the runaway log volume and has no operational value at INFO.
+    present = any(sf_field['name'] == field for sf_field in fields)
+    logger.info(f"Field {sanitize_log(field)} present in {sanitize_log(sobject)}: {present}")
+    _FIELD_PRESENCE_CACHE[cache_key] = (present, time.time())
+    return present
 
   def query(self, query):#TODO: create generator that takes care of subsequent request for more than 200 records
     logger.info("Salesforce: Query")
@@ -237,24 +282,28 @@ class Salesforce:
 
   def update(self, sobject, sobj_id, data):
     logger.info("Salesforce: Update")
-    url = '%s/services/data/%s/sobjects/%s/%s' % (self.host, self.version, sobject, sobj_id)
+    url = '%s/services/data/%s/sobjects/%s/%s' % (self.host, self.version, _path_segment(sobject), _path_segment(sobj_id))
     resp = self.makeRequest(self.request.patch, **{"url": url, "data": data})
     return resp.status_code
 
   def update_by_external(self, sobject, field, sobj_id, data):
     logger.info("Salesforce: Update by external")
+    # Left unencoded on purpose. This is called only by the reporting Lambdas, which build the
+    # object, field and external ID from Amazon Connect data (for example an interval start
+    # time). Those IDs can contain characters such as ':' and '+', and existing records were
+    # written with the unencoded form, so encoding here could stop upserts matching them.
     url = '%s/services/data/%s/sobjects/%s/%s/%s' % (self.host, self.version, sobject, field, sobj_id)
     self.makeRequest(self.request.patch, **{"url": url, "data": data})
 
   def create(self, sobject, data):
     logger.info("Salesforce: Create")
-    url = '%s/services/data/%s/sobjects/%s' % (self.host, self.version, sobject)
+    url = '%s/services/data/%s/sobjects/%s' % (self.host, self.version, _path_segment(sobject))
     resp = self.makeRequest(self.request.post, **{"url": url, "data": data})
     return resp.json()['id']
 
   def delete(self, sobject, sobject_id):
     logger.info("Salesforce: Delete")
-    url = '%s/services/data/%s/sobjects/%s/%s' % (self.host, self.version, sobject, sobject_id)
+    url = '%s/services/data/%s/sobjects/%s/%s' % (self.host, self.version, _path_segment(sobject), _path_segment(sobject_id))
     resp = self.makeRequest(self.request.delete, **{"url": url})
 
   def is_authenticated(self):
@@ -298,7 +347,7 @@ class Salesforce:
 
   def createChatterComment(self, sfeedElementId, data):
     logger.info("Salesforce: CreateComment" )
-    url = '%s/services/data/%s/chatter/feed-elements/%s/capabilities/comments/items' % (self.host, self.version, sfeedElementId)
+    url = '%s/services/data/%s/chatter/feed-elements/%s/capabilities/comments/items' % (self.host, self.version, _path_segment(sfeedElementId))
     data = {
         'body' : {
         'messageSegments' : [

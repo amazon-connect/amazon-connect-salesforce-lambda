@@ -175,10 +175,6 @@ Parameters:
     Type: CommaDelimitedList
     Description: The list of Subnets for the Virtual Private Cloud (VPC). Not required if PrivateVpcEnabled is set to false.
     Default: ''
-  SalesforceExecuteAWSServiceUser:
-    Default: ''
-    Description: This is the name of the IAM User used to call sfExecuteAWSService lambda.
-    Type: String
   MonitoringDashboardEnabled:
     Default: true
     Description: Set to false to skip creating the CloudWatch monitoring dashboard for this stack.
@@ -213,7 +209,6 @@ Conditions:
   SalesforceCredentialsKMSKeyARNHasValue: !Not [!Equals [!Ref SalesforceCredentialsKMSKeyARN, '']]
   CTRKinesisARNHasValue: !Not [!Equals [!Ref CTRKinesisARN, '']]
   AmazonConnectInstanceIdHasValue: !Not [!Equals [!Ref AmazonConnectInstanceId, '']]
-  SalesforceExecuteAWSServiceUserHasValue: !Not [!Equals [!Ref SalesforceExecuteAWSServiceUser, '']]
   MonitoringDashboardEnabledCondition: !Or [!Equals [!Ref MonitoringDashboardEnabled, true], !Equals [!Ref MonitoringDashboardEnabled, 'True']]
 
   CTREventSourceMappingCondition:
@@ -326,19 +321,6 @@ Resources:
       CompatibleRuntimes:
        - python3.12
 
-  invokeSfExecuteAWSServicePolicy:
-    Type: AWS::IAM::ManagedPolicy
-    Properties:
-      Path: /
-      PolicyDocument:
-        Statement:
-        - Action:
-          - lambda:InvokeFunction
-          Effect: Allow
-          Resource:
-            Fn::GetAtt: sfExecuteAWSService.Arn
-        Version: '2012-10-17'
-
   SecretsManagerManagedPolicy:
     Condition: SalesforceCredentialsSecretsManagerARNHasValue
     Type: AWS::IAM::ManagedPolicy
@@ -423,103 +405,6 @@ Resources:
       - !Ref CloudWatchManagedPolicy
       - !If [PrivateVpcEnabledCondition, !Ref VpcManagedPolicy, !Ref AWS::NoValue]
   
-  sfExecuteAWSServiceRole:
-    Type: AWS::IAM::Role
-    Properties:
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          Effect: Allow
-          Principal:
-            Service:
-            - lambda.amazonaws.com
-          Action:
-          - sts:AssumeRole
-      ManagedPolicyArns:
-        - !Ref CloudWatchManagedPolicy
-        - !If [PrivateVpcEnabledCondition, !Ref VpcManagedPolicy, !Ref AWS::NoValue]
-      Policies:
-      - Fn::If:
-        - AmazonConnectInstanceIdHasValue
-        - PolicyDocument:
-            Statement:
-            - Action:
-              - connect:ResumeContactRecording
-              - connect:UpdateContactAttributes
-              - connect:StartContactRecording
-              - connect:SuspendContactRecording
-              - connect:StopContactRecording
-              Effect: Allow
-              Resource: 
-                Fn::Sub: arn:aws:connect:${AWS::Region}:${AWS::AccountId}:instance/${AmazonConnectInstanceId}/*
-            Version: '2012-10-17'
-          PolicyName: sfExecuteAWSServiceConnectContactLensPolicy
-        - !Ref AWS::NoValue
-      - PolicyDocument:
-          Statement:
-          - Action:
-            - connect:CreateInstance
-            - connect:ListInstances
-            - ds:DescribeDirectories
-            - ds:AuthorizeApplication
-            - ds:CheckAlias
-            - ds:CreateAlias
-            - ds:CreateIdentityPoolDirectory
-            - ds:DeleteDirectory
-            - ds:UnauthorizeApplication
-            Effect: Allow
-            Resource: '*'
-          - Action:
-            - connect:AssociateApprovedOrigin
-            - connect:AssociateInstanceStorageConfig
-            - connect:ListInstanceStorageConfigs
-            - connect:UpdateInstanceStorageConfig
-            Effect: Allow
-            Resource:
-              Fn::Sub: arn:aws:connect:${AWS::Region}:${AWS::AccountId}:instance/*
-          Version: '2012-10-17'
-        PolicyName: sfExecuteAWSServiceConnectGuidedSetupInstancePolicy
-      - PolicyDocument:
-          Statement:
-          - Action:
-            - kms:CreateGrant
-            - kms:DescribeKey
-            Effect: Allow
-            Resource:
-              Fn::Sub: arn:aws:kms:*:${AWS::AccountId}:key/*
-          Version: '2012-10-17'
-        PolicyName: sfExecuteAWSServiceConnectGuidedSetupInstancePolicyKMS
-      - PolicyDocument:
-          Statement:
-          - Action:
-            - s3:GetBucketLocation
-            - s3:GetBucketAcl
-            - s3:CreateBucket
-            Effect: Allow
-            Resource: 'arn:aws:s3:::*'
-          Version: '2012-10-17'
-        PolicyName: sfExecuteAWSServiceConnectGuidedSetupInstancePolicyS3
-      - PolicyDocument:
-          Statement:
-          - Action:
-            - kinesis:CreateStream
-            - kinesis:DescribeStream
-            Effect: Allow
-            Resource: 
-              Fn::Sub: arn:aws:kinesis:${AWS::Region}:${AWS::AccountId}:stream/*
-          Version: '2012-10-17'
-        PolicyName: sfExecuteAWSServiceConnectGuidedSetupInstancePolicyKinesis
-      - PolicyDocument:
-          Statement:
-          - Action:
-            - iam:PutRolePolicy
-            - iam:CreateServiceLinkedRole
-            Effect: Allow
-            Resource: 
-              Fn::Sub: arn:aws:iam::${AWS::AccountId}:role/aws-service-role/connect.amazonaws.com*
-          Version: '2012-10-17'
-        PolicyName: sfExecuteAWSServiceServiceLinkedRolePolicy
-
   sfLambdaBasicExecWithS3Read:
     Type: AWS::IAM::Role
     Properties:
@@ -1025,43 +910,6 @@ Resources:
                     Ref: SalesforceCredentialsSecretsManagerARN
                 LOGGING_LEVEL:
                     Ref: LambdaLoggingLevel
-
-  sfExecuteAWSService:
-    Type: AWS::Serverless::Function
-    Properties:
-        Handler: sfExecuteAWSService.lambda_handler
-        VpcConfig: 
-          !If
-            - PrivateVpcEnabledCondition
-            - SubnetIds: !Ref VpcSubnetList
-              SecurityGroupIds: !Ref VpcSecurityGroupList
-            - Ref: AWS::NoValue
-        Role:
-          Fn::GetAtt: sfExecuteAWSServiceRole.Arn
-        Timeout: 10
-        Environment:
-            Variables:
-              CLOUDFORMATION_STACK_ID:
-                Ref: AWS::StackId
-              CLOUDFORMATION_STACK_NAME:
-                Ref: AWS::StackName
-              LOGGING_LEVEL:
-                Ref: LambdaLoggingLevel
-              RECORDING_BUCKET_NAME:
-                Ref: ConnectRecordingS3BucketName
-              NAMESPACE:
-                Ref: SalesforceAdapterNamespace
-              SALESFORCE_HOST:
-                Ref: SalesforceHost
-
-  sfExecuteAWSServiceInvokePermission:
-    Type: AWS::Lambda::Permission
-    Condition: SalesforceExecuteAWSServiceUserHasValue
-    Properties:
-      FunctionName: !GetAtt sfExecuteAWSService.Arn
-      Action: lambda:InvokeFunction
-      Principal:
-        Fn::Sub: arn:aws:iam::${AWS::AccountId}:user/${SalesforceExecuteAWSServiceUser}
 
   sfContactTraceRecord:
     Type: AWS::Serverless::Function
